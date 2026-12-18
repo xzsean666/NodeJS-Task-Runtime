@@ -8,6 +8,7 @@ export type WorkerInboundMessage =
   | {
       type: "EXECUTE";
       executionId: string;
+      fnId?: string;
       fnCode?: string;
       modulePath?: string;
       exportName?: string;
@@ -16,6 +17,7 @@ export type WorkerInboundMessage =
     }
   | {
       type: "PING";
+      pingId?: string;
     };
 
 export type WorkerOutboundMessage =
@@ -39,6 +41,7 @@ export type WorkerOutboundMessage =
     }
   | {
       type: "PONG";
+      pingId?: string;
     };
 
 export interface WorkerPoolOptions {

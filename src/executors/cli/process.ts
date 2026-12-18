@@ -2,9 +2,10 @@
  * Child process execution and stdio management for CLI commands.
  */
 
+import fs from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { ExecutionContext } from "../../core/execution.js";
-import { writeToStdin, formatOutput } from "../../transport/protocol.js";
+import { writeToStdin, formatOutput, attachOutputCollectors, killProcessTree } from "../../transport/protocol.js";
 import { RuntimeError, RuntimeErrorCode } from "../../execution/error.js";
 
 export interface CliProcessOptions {
@@ -12,7 +13,7 @@ export interface CliProcessOptions {
   args?: string[] | ((input: any) => string[]);
   cwd?: string;
   env?: Record<string, string>;
-  stdin?: "json" | "string" | "binary" | "pipe";
+  stdin?: "json" | "string" | "binary" | "pipe" | "ignore";
   stdout?: "json" | "string" | "binary" | "inherit" | "ignore";
   stderr?: "string" | "binary" | "inherit" | "ignore";
 }
@@ -33,8 +34,12 @@ export function parseCommandLine(commandLine: string): string[] {
     if (inQuotes) {
       if (char === quoteChar) {
         inQuotes = false;
-      } else if (char === "\\" && i + 1 < commandLine.length && commandLine[i + 1] === quoteChar) {
-        current += quoteChar;
+      } else if (
+        char === "\\" &&
+        i + 1 < commandLine.length &&
+        (commandLine[i + 1] === quoteChar || commandLine[i + 1] === "\\")
+      ) {
+        current += commandLine[i + 1];
         i++;
       } else {
         current += char;
@@ -110,7 +115,12 @@ export function runCliProcess<TInput = unknown, TOutput = unknown>(
       }
     } else if (Array.isArray(options.args)) {
       resolvedArgs = options.args;
-    } else if (typeof resolvedCommand === "string" && !options.args && resolvedCommand.includes(" ")) {
+    } else if (
+      typeof resolvedCommand === "string" &&
+      !options.args &&
+      resolvedCommand.includes(" ") &&
+      !fs.existsSync(resolvedCommand)
+    ) {
       const parsed = parseCommandLine(resolvedCommand);
       if (parsed.length > 0) {
         resolvedCommand = parsed[0];
@@ -118,13 +128,16 @@ export function runCliProcess<TInput = unknown, TOutput = unknown>(
       }
     }
 
-    const env = { ...process.env, ...options.env };
+    const env =
+      options.inheritEnv === false ? { ...options.env } : { ...process.env, ...options.env };
     const cwd = options.cwd ?? process.cwd();
 
     // Determine stdio config
-    const stdinMode = options.stdin ? "pipe" : "pipe";
+    const stdinMode = options.stdin === "ignore" ? "ignore" : "pipe";
     const stdoutMode = options.stdout === "inherit" ? "inherit" : options.stdout === "ignore" ? "ignore" : "pipe";
     const stderrMode = options.stderr === "inherit" ? "inherit" : options.stderr === "ignore" ? "ignore" : "pipe";
+    const canDetach =
+      process.platform !== "win32" && stdoutMode !== "inherit" && stderrMode !== "inherit";
 
     let child: ChildProcess;
     try {
@@ -133,6 +146,7 @@ export function runCliProcess<TInput = unknown, TOutput = unknown>(
         env,
         stdio: [stdinMode, stdoutMode, stderrMode],
         shell: false,
+        detached: canDetach,
       });
     } catch (err: any) {
       let msg = `Failed to spawn command '${resolvedCommand}': ${err.message}`;
@@ -156,69 +170,24 @@ export function runCliProcess<TInput = unknown, TOutput = unknown>(
       onSpawn(child);
     }
 
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
     const maxBuffer =
       options.maxBuffer ??
       (options.metadata?.maxBuffer as number | undefined) ??
       10 * 1024 * 1024;
-    let totalBytes = 0;
-    let overflow = false;
-
-    if (child.stdout) {
-      child.stdout.on("data", (chunk: Buffer) => {
-        totalBytes += chunk.length;
-        if (totalBytes > maxBuffer && !overflow) {
-          overflow = true;
-          try {
-            child.kill("SIGKILL");
-          } catch {}
-          return;
-        }
-        stdoutChunks.push(chunk);
-        if (typeof (options as any).onStdout === "function") {
-          try {
-            (options as any).onStdout(chunk);
-          } catch {}
-        }
-      });
-    }
-
-    if (child.stderr) {
-      child.stderr.on("data", (chunk: Buffer) => {
-        totalBytes += chunk.length;
-        if (totalBytes > maxBuffer && !overflow) {
-          overflow = true;
-          try {
-            child.kill("SIGKILL");
-          } catch {}
-          return;
-        }
-        stderrChunks.push(chunk);
-        if (typeof (options as any).onStderr === "function") {
-          try {
-            (options as any).onStderr(chunk);
-          } catch {}
-        }
-      });
-    }
+    const collector = attachOutputCollectors(child, {
+      maxBuffer,
+      onStdout: (options as any).onStdout,
+      onStderr: (options as any).onStderr,
+    });
 
     // Handle AbortSignal cancellation
     let killTimer: NodeJS.Timeout | undefined;
     const onAbort = () => {
-      try {
-        child.kill("SIGTERM");
-        killTimer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }, 1000);
-        killTimer?.unref();
-      } catch {
-        // ignore
-      }
+      killProcessTree(child, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killProcessTree(child, "SIGKILL");
+      }, 1000);
+      killTimer?.unref();
     };
 
     if (context.signal) {
@@ -235,11 +204,10 @@ export function runCliProcess<TInput = unknown, TOutput = unknown>(
         // Suppress EPIPE errors if child exits before reading stdin
       });
       try {
-        writeToStdin(child.stdin, context.input, options.stdin ?? "json");
+        const stdinFormat = options.stdin && options.stdin !== "ignore" ? options.stdin : "json";
+        writeToStdin(child.stdin, context.input, stdinFormat);
       } catch (err) {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
+        killProcessTree(child, "SIGKILL");
         if (killTimer) clearTimeout(killTimer);
         if (context.signal) {
           context.signal.removeEventListener("abort", onAbort);
@@ -276,11 +244,11 @@ export function runCliProcess<TInput = unknown, TOutput = unknown>(
         context.signal.removeEventListener("abort", onAbort);
       }
 
-      const stdoutBuffer = Buffer.concat(stdoutChunks);
-      const stderrBuffer = Buffer.concat(stderrChunks);
+      const stdoutBuffer = Buffer.concat(collector.stdoutChunks);
+      const stderrBuffer = Buffer.concat(collector.stderrChunks);
       const stderrStr = stderrBuffer.toString("utf-8").trim();
 
-      if (overflow) {
+      if (collector.overflow) {
         reject(
           RuntimeError.bufferOverflow(maxBuffer, {
             taskId: context.taskId,

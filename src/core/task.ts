@@ -3,6 +3,11 @@
  */
 
 import type { TaskOptions, BatchOptions } from "./types.js";
+import { RuntimeError } from "../execution/error.js";
+
+export interface TaskCallableHints {
+  getDefaultChunkDivisor?: () => number;
+}
 
 export interface TaskCallable<TInput = unknown, TOutput = unknown> {
   (input: TInput, callOptions?: Partial<TaskOptions<TInput>>): Promise<TOutput>;
@@ -78,7 +83,8 @@ async function runSettledWithConcurrencyLimit<TIn, TOut>(
 
 export function createTaskCallable<TInput = unknown, TOutput = unknown>(
   executorFn: (input: TInput, options?: Partial<TaskOptions<TInput>>) => Promise<TOutput>,
-  options: TaskOptions<TInput> = {}
+  options: TaskOptions<TInput> = {},
+  hints?: TaskCallableHints
 ): TaskCallable<TInput, TOutput> {
   const callable = function (
     input: TInput,
@@ -108,10 +114,14 @@ export function createTaskCallable<TInput = unknown, TOutput = unknown>(
     );
 
     if (isChunked && inputs.length > 0) {
+      const defaultDivisor = Math.max(1, hints?.getDefaultChunkDivisor?.() ?? 4);
       const size =
         batchOptions?.chunkSize && batchOptions.chunkSize > 0
           ? batchOptions.chunkSize
-          : Math.max(1, Math.ceil(inputs.length / (concurrency > 0 ? concurrency : 4)));
+          : Math.max(
+              1,
+              Math.ceil(inputs.length / (concurrency > 0 ? concurrency : defaultDivisor))
+            );
 
       const chunks: TInput[][] = [];
       for (let i = 0; i < inputs.length; i += size) {
@@ -159,21 +169,40 @@ export function createTaskCallable<TInput = unknown, TOutput = unknown>(
       | ((input: TOutput) => Promise<TNextOutput> | TNextOutput)
   ): TaskCallable<TInput, TNextOutput> {
     const nextTaskName = (nextTask as any).taskName ?? (nextTask as any).name ?? "pipe";
+    const isTaskCallable =
+      typeof nextTask === "function" &&
+      "batch" in nextTask &&
+      "pipe" in nextTask;
     const pipedFn = async (
       input: TInput,
       callOptions?: Partial<TaskOptions<TInput>>
     ): Promise<TNextOutput> => {
       const intermediate = await callable(input, callOptions);
+      if (callOptions?.signal?.aborted) {
+        throw RuntimeError.cancelled(
+          callOptions.signal.reason ? String(callOptions.signal.reason) : "Pipeline aborted"
+        );
+      }
+      if (isTaskCallable) {
+        const forwardedOptions: Partial<TaskOptions<TOutput>> = {};
+        if (callOptions?.signal !== undefined) forwardedOptions.signal = callOptions.signal;
+        if (callOptions?.priority !== undefined) forwardedOptions.priority = callOptions.priority;
+        return (nextTask as TaskCallable<TOutput, TNextOutput>)(intermediate, forwardedOptions);
+      }
       if (typeof nextTask === "function") {
         return nextTask(intermediate);
       }
       return (nextTask as any)(intermediate);
     };
 
-    return createTaskCallable<TInput, TNextOutput>(pipedFn, {
-      ...options,
-      name: `${options.name ?? "task"}->${nextTaskName}`,
-    });
+    return createTaskCallable<TInput, TNextOutput>(
+      pipedFn,
+      {
+        ...options,
+        name: `${options.name ?? "task"}->${nextTaskName}`,
+      },
+      hints
+    );
   };
 
   return callable;

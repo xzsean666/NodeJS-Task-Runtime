@@ -3,9 +3,11 @@
  */
 
 import { createRuntime } from "../api/runtime.js";
+import type { TaskRuntime } from "../core/runtime.js";
 import type { RuntimeOptions } from "../core/types.js";
 
 export const TASK_RUNTIME = "TASK_RUNTIME";
+const TASK_RUNTIME_LIFECYCLE = "TASK_RUNTIME_LIFECYCLE";
 
 export interface NestTaskRuntimeOptions extends RuntimeOptions {
   /**
@@ -41,6 +43,18 @@ export interface NestTaskRuntimeAsyncOptions {
  * export class AppModule {}
  * ```
  */
+function createLifecycleProvider() {
+  return {
+    provide: TASK_RUNTIME_LIFECYCLE,
+    useFactory: (runtime: TaskRuntime) => ({
+      async onModuleDestroy() {
+        await runtime.shutdown();
+      },
+    }),
+    inject: [TASK_RUNTIME],
+  };
+}
+
 export class TaskRuntimeModule {
   static forRoot(options: NestTaskRuntimeOptions = {}) {
     const { isGlobal = true, ...runtimeOpts } = options;
@@ -54,7 +68,7 @@ export class TaskRuntimeModule {
     return {
       module: TaskRuntimeModule,
       global: isGlobal,
-      providers: [runtimeProvider],
+      providers: [runtimeProvider, createLifecycleProvider()],
       exports: [TASK_RUNTIME],
     };
   }
@@ -73,7 +87,7 @@ export class TaskRuntimeModule {
     return {
       module: TaskRuntimeModule,
       global: isGlobal,
-      providers: [runtimeProvider],
+      providers: [runtimeProvider, createLifecycleProvider()],
       exports: [TASK_RUNTIME],
     };
   }

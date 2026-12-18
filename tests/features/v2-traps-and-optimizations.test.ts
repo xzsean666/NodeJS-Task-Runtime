@@ -141,7 +141,7 @@ describe("Traps Avoidance & Enterprise Optimizations", () => {
   });
 
   describe("Trap 5: NestJS Module Integration (TaskRuntimeModule)", () => {
-    it("should configure dynamic module via TaskRuntimeModule.forRoot()", () => {
+    it("should configure dynamic module via TaskRuntimeModule.forRoot()", async () => {
       const dynamicModule = TaskRuntimeModule.forRoot({
         workers: 4,
         isGlobal: true,
@@ -149,14 +149,14 @@ describe("Traps Avoidance & Enterprise Optimizations", () => {
       });
 
       expect(dynamicModule.global).toBe(true);
-      expect(dynamicModule.providers.length).toBe(1);
+      expect(dynamicModule.providers.length).toBe(2);
       expect(dynamicModule.providers[0].provide).toBe(TASK_RUNTIME);
 
-      const createdRuntime = dynamicModule.providers[0].useFactory();
+      const createdRuntime = dynamicModule.providers[0].useFactory!();
       expect(createdRuntime).toBeDefined();
       expect(createdRuntime.options.workers).toBe(4);
       expect(createdRuntime.options.maxTasksPerWorker).toBe(1000);
-      createdRuntime.destroy();
+      await createdRuntime.destroy();
     });
 
     it("should configure dynamic module via TaskRuntimeModule.forRootAsync()", async () => {

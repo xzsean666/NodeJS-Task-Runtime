@@ -4,7 +4,7 @@
  * A unified, high-performance Task Execution Runtime for Node.js.
  */
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.1";
 
 // API Entrypoints
 export { createRuntime } from "./api/runtime.js";
@@ -28,6 +28,7 @@ export type {
   TaskHandler,
   RuntimeOptions,
   RuntimeStats,
+  RuntimeHealth,
   ActiveTaskInfo,
 } from "./core/types.js";
 
@@ -94,13 +95,14 @@ export {
 export { ThreadExecutor } from "./executors/thread/executor.js";
 export { WorkerPool } from "./executors/thread/pool.js";
 export { ProcessExecutor } from "./executors/process/executor.js";
+export { ProcessPool, type ProcessPoolOptions, type ProcessExecutionPayload } from "./executors/process/pool.js";
 export { CLIExecutor } from "./executors/cli/executor.js";
 export { parseCommandLine, type CliProcessOptions } from "./executors/cli/process.js";
 
 // Transport Protocols
 export { serializeJson, parseJson } from "./transport/json.js";
 export { toBuffer } from "./transport/binary.js";
-export { writeToStdin, formatOutput } from "./transport/protocol.js";
+export { writeToStdin, formatOutput, killProcessTree } from "./transport/protocol.js";
 
 // NestJS Integration
 export {

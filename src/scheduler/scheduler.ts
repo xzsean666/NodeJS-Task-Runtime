@@ -106,13 +106,21 @@ export class TaskScheduler {
     // Backpressure enforcement
     if (this.maxQueueSize > 0 && this.queue.size >= this.maxQueueSize) {
       if (this.overflowStrategy === "drop_oldest") {
-        const dropped = this.queue.dequeue();
+        const dropped = this.queue.dequeueOldest();
         if (dropped) {
           dropped.cleanupQueueSignal?.();
+          const dropMessage = `Task dropped from queue due to queue limit (${this.maxQueueSize})`;
+          this.eventEmitter?.emit("task:cancel", {
+            taskId: dropped.context.taskId,
+            executionId: dropped.context.executionId,
+            taskName: dropped.context.taskName,
+            stage: "queued",
+            reason: dropMessage,
+          });
           dropped.reject(
             new RuntimeError({
               code: "QUEUE_FULL",
-              message: `Task dropped from queue due to queue limit (${this.maxQueueSize})`,
+              message: dropMessage,
               taskId: dropped.context.taskId,
               executionId: dropped.context.executionId,
               executor: dropped.context.executorType,
@@ -164,6 +172,10 @@ export class TaskScheduler {
               cleanupQueueSignal();
               cleanupQueueSignal = undefined;
             }
+            if (context.status === "timed_out") {
+              reject(context.error);
+              return;
+            }
             const cancelErr = context.markCancelled(
               context.signal.reason ? String(context.signal.reason) : "Cancelled while in queue"
             );
@@ -196,6 +208,10 @@ export class TaskScheduler {
     this.isDispatching = true;
     try {
       while (!this.queue.isEmpty) {
+        if (!this.concurrency.hasGlobalSlot()) {
+          break;
+        }
+
         const top = this.queue.peek();
         if (!top) break;
 
@@ -232,6 +248,13 @@ export class TaskScheduler {
               executionId: candidate.context.executionId,
               executor: candidate.context.executorType,
             });
+          this.eventEmitter?.emit("task:cancel", {
+            taskId: candidate.context.taskId,
+            executionId: candidate.context.executionId,
+            taskName: candidate.context.taskName,
+            stage: "queued",
+            reason: err.message,
+          });
           candidate.reject(err);
           continue;
         }
@@ -282,6 +305,24 @@ export class TaskScheduler {
                 executionId: context.executionId,
                 executor: context.executorType,
               }));
+        if (context.status === "timed_out") {
+          this.eventEmitter?.emit("task:error", {
+            taskId: context.taskId,
+            executionId: context.executionId,
+            taskName: context.taskName,
+            executor: context.executorType,
+            durationMs: context.durationMs ?? 0,
+            error: cancelErr,
+          });
+        } else {
+          this.eventEmitter?.emit("task:cancel", {
+            taskId: context.taskId,
+            executionId: context.executionId,
+            taskName: context.taskName,
+            stage: "running",
+            reason: cancelErr.message,
+          });
+        }
         reject(cancelErr);
         return;
       }
@@ -346,6 +387,13 @@ export class TaskScheduler {
       if (item) {
         item.cleanupQueueSignal?.();
         const err = item.context.markCancelled(reason);
+        this.eventEmitter?.emit("task:cancel", {
+          taskId: item.context.taskId,
+          executionId: item.context.executionId,
+          taskName: item.context.taskName,
+          stage: "queued",
+          reason: err.message,
+        });
         item.reject(err);
       }
     }

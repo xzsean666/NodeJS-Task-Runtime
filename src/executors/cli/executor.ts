@@ -6,6 +6,7 @@ import type { ChildProcess } from "node:child_process";
 import type { Executor, ExecutorStats } from "../../core/executor.js";
 import type { ExecutionContext } from "../../core/execution.js";
 import { runCliProcess } from "./process.js";
+import { killProcessTree } from "../../transport/protocol.js";
 import { RuntimeError, RuntimeErrorCode } from "../../execution/error.js";
 
 export class CLIExecutor implements Executor {
@@ -45,11 +46,7 @@ export class CLIExecutor implements Executor {
   async terminate(executionId: string, _reason = "Terminated by request"): Promise<void> {
     const child = this.activeProcesses.get(executionId);
     if (child) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      killProcessTree(child, "SIGKILL");
       this.activeProcesses.delete(executionId);
     }
   }
@@ -62,11 +59,7 @@ export class CLIExecutor implements Executor {
 
   async destroy(): Promise<void> {
     for (const child of this.activeProcesses.values()) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      killProcessTree(child, "SIGKILL");
     }
     this.activeProcesses.clear();
   }

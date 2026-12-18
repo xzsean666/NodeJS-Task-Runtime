@@ -86,6 +86,30 @@ export class PriorityQueue<T> implements Queue<T> {
     return matchedItem;
   }
 
+  /**
+   * Dequeues the oldest item in the queue (smallest insertion sequence),
+   * avoiding dropping the highest-priority item during overflow handling.
+   */
+  dequeueOldest(): T | undefined {
+    if (this.heap.length === 0) return undefined;
+
+    let oldestIndex = 0;
+    for (let i = 1; i < this.heap.length; i++) {
+      if (this.heap[i].sequence < this.heap[oldestIndex].sequence) {
+        oldestIndex = i;
+      }
+    }
+
+    const oldestItem = this.heap[oldestIndex].item;
+    const last = this.heap.pop()!;
+    if (oldestIndex < this.heap.length) {
+      this.heap[oldestIndex] = last;
+      this.siftDown(oldestIndex);
+      this.siftUp(oldestIndex);
+    }
+    return oldestItem;
+  }
+
   clear(): void {
     this.heap = [];
     this.sequenceCounter = 0;

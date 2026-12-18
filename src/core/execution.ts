@@ -11,7 +11,7 @@ import type {
   ExecutorType,
   TaskOptions,
 } from "./types.js";
-import { RuntimeError } from "../execution/error.js";
+import { RuntimeError, RuntimeErrorCode } from "../execution/error.js";
 
 export interface ExecutionContextOptions<TInput = unknown> {
   taskId?: string;
@@ -102,26 +102,67 @@ export class ExecutionContext<TInput = unknown, TOutput = unknown> {
     return this.abortController.signal.aborted;
   }
 
+  get isChunk(): boolean {
+    return Boolean(this.options.metadata?.isChunk);
+  }
+
   /**
    * Generates a managed unique temporary file path on disk.
    * Auto-cleaned based on options.autoCleanTemp (default: cleaned on error).
    */
   createTempFile(suffix = ".tmp"): string {
-    const safeSuffix = suffix.startsWith(".") ? suffix : `.${suffix}`;
-    const filename = `task_${this.taskId.slice(0, 12)}_${randomUUID().slice(0, 8)}${safeSuffix}`;
-    const filePath = path.join(os.tmpdir(), filename);
-    this.tempFiles.push(filePath);
-    return filePath;
+    const cleanSuffix = this.sanitizeTempSegment(suffix, "suffix");
+    const safeSuffix = cleanSuffix.startsWith(".") ? cleanSuffix : `.${cleanSuffix}`;
+    const filename = `task_${this.sanitizeIdSegment(this.taskId)}_${randomUUID()}${safeSuffix}`;
+    return this.registerTempPath(os.tmpdir(), filename, this.tempFiles);
   }
 
   /**
    * Generates a managed unique temporary directory path on disk.
    */
   createTempDir(prefix = "task_dir_"): string {
-    const dirname = `${prefix}${this.taskId.slice(0, 12)}_${randomUUID().slice(0, 8)}`;
-    const dirPath = path.join(os.tmpdir(), dirname);
-    this.tempDirs.push(dirPath);
-    return dirPath;
+    const cleanPrefix = this.sanitizeTempSegment(prefix, "prefix");
+    const dirname = `${cleanPrefix}${this.sanitizeIdSegment(this.taskId)}_${randomUUID()}`;
+    return this.registerTempPath(os.tmpdir(), dirname, this.tempDirs);
+  }
+
+  private sanitizeIdSegment(value: string): string {
+    return value.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 16) || "task";
+  }
+
+  private sanitizeTempSegment(segment: string, label: string): string {
+    if (
+      segment.includes("/") ||
+      segment.includes("\\") ||
+      segment.includes("..") ||
+      segment.includes("\0")
+    ) {
+      throw new RuntimeError({
+        code: RuntimeErrorCode.INVALID_ARGUMENT,
+        message: `Invalid temp ${label}: path separators and traversal segments are not allowed`,
+        taskId: this.taskId,
+        executionId: this.executionId,
+        executor: this.executorType,
+      });
+    }
+    return segment;
+  }
+
+  private registerTempPath(baseDir: string, name: string, targetList: string[]): string {
+    const resolvedBase = path.resolve(baseDir);
+    const fullPath = path.resolve(resolvedBase, name);
+    const rel = path.relative(resolvedBase, fullPath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || rel.includes(path.sep)) {
+      throw new RuntimeError({
+        code: RuntimeErrorCode.INVALID_ARGUMENT,
+        message: "Resolved temp path escapes temporary directory",
+        taskId: this.taskId,
+        executionId: this.executionId,
+        executor: this.executorType,
+      });
+    }
+    targetList.push(fullPath);
+    return fullPath;
   }
 
   /**
@@ -214,6 +255,22 @@ export class ExecutionContext<TInput = unknown, TOutput = unknown> {
   }
 
   markCancelled(reason?: string): RuntimeError {
+    if (
+      this.status === "cancelled" ||
+      this.status === "timed_out" ||
+      this.status === "completed" ||
+      this.status === "failed"
+    ) {
+      return (
+        this.error ??
+        RuntimeError.cancelled(reason, {
+          taskId: this.taskId,
+          executionId: this.executionId,
+          executor: this.executorType,
+          retryCount: this.retryCount,
+        })
+      );
+    }
     this.status = "cancelled";
     this.completedAt = Date.now();
     this.durationMs = this.startedAt ? this.completedAt - this.startedAt : 0;

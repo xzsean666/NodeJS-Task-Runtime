@@ -45,6 +45,7 @@ export interface TaskTimeoutEvent {
   executionId: string;
   taskName?: string;
   timeoutMs: number;
+  stage?: "queued" | "running";
 }
 
 export interface TaskCancelEvent {
@@ -119,10 +120,16 @@ export type RuntimeEventListener<K extends RuntimeEventName> = (
 
 export class RuntimeEventEmitter {
   private readonly emitter = new EventEmitter();
+  private onListenerError?: (event: RuntimeEventName, error: unknown) => void;
 
-  constructor() {
+  constructor(onListenerError?: (event: RuntimeEventName, error: unknown) => void) {
     // Avoid default listener leak warnings for high-throughput runtime
     this.emitter.setMaxListeners(100);
+    this.onListenerError = onListenerError;
+  }
+
+  setListenerErrorHandler(handler?: (event: RuntimeEventName, error: unknown) => void): void {
+    this.onListenerError = handler;
   }
 
   on<K extends RuntimeEventName>(event: K, listener: RuntimeEventListener<K>): this {
@@ -141,7 +148,18 @@ export class RuntimeEventEmitter {
   }
 
   emit<K extends RuntimeEventName>(event: K, payload: RuntimeEventMap[K]): boolean {
-    return this.emitter.emit(event, payload);
+    const listeners = this.emitter.rawListeners(event);
+    if (listeners.length === 0) {
+      return false;
+    }
+    for (const listener of listeners) {
+      try {
+        (listener as (...args: unknown[]) => void)(payload);
+      } catch (err) {
+        this.onListenerError?.(event, err);
+      }
+    }
+    return true;
   }
 
   removeAllListeners(event?: RuntimeEventName): this {

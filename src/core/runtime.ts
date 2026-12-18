@@ -8,6 +8,7 @@ import type {
   CliTaskOptions,
   BatchOptions,
   RuntimeStats,
+  RuntimeHealth,
   ActiveTaskInfo,
   TaskHandler,
   ExecutorType,
@@ -34,7 +35,78 @@ import { normalizeRetryOptions } from "../execution/retry.js";
 import type { Executor } from "./executor.js";
 import { resolveWorkerCount } from "../resource/cpu.js";
 import { parseMemoryLimit } from "../resource/memory.js";
+import type { ResourceLimits } from "../resource/limits.js";
 import type { Logger } from "../observability/logger.js";
+import { RuntimeError, RuntimeErrorCode } from "../execution/error.js";
+
+function validateRuntimeOptions(options: RuntimeOptions): void {
+  if (
+    typeof options.workers === "number" &&
+    (!Number.isFinite(options.workers) || options.workers < 1)
+  ) {
+    throw new RuntimeError({
+      code: RuntimeErrorCode.INVALID_ARGUMENT,
+      message: `Invalid workers option: ${options.workers}. Must be a positive number, 'auto', 'max', or 'all'`,
+    });
+  }
+  if (
+    options.maxConcurrency !== undefined &&
+    (!Number.isFinite(options.maxConcurrency) || options.maxConcurrency < 0)
+  ) {
+    throw new RuntimeError({
+      code: RuntimeErrorCode.INVALID_ARGUMENT,
+      message: `Invalid maxConcurrency option: ${options.maxConcurrency}. Must be >= 0`,
+    });
+  }
+  if (
+    options.maxQueueSize !== undefined &&
+    (!Number.isFinite(options.maxQueueSize) || options.maxQueueSize < 0)
+  ) {
+    throw new RuntimeError({
+      code: RuntimeErrorCode.INVALID_ARGUMENT,
+      message: `Invalid maxQueueSize option: ${options.maxQueueSize}. Must be >= 0`,
+    });
+  }
+  if (
+    options.defaultTimeout !== undefined &&
+    (!Number.isFinite(options.defaultTimeout) || options.defaultTimeout < 0)
+  ) {
+    throw new RuntimeError({
+      code: RuntimeErrorCode.INVALID_ARGUMENT,
+      message: `Invalid defaultTimeout option: ${options.defaultTimeout}. Must be >= 0`,
+    });
+  }
+  if (
+    options.shutdownTimeout !== undefined &&
+    (!Number.isFinite(options.shutdownTimeout) || options.shutdownTimeout < 0)
+  ) {
+    throw new RuntimeError({
+      code: RuntimeErrorCode.INVALID_ARGUMENT,
+      message: `Invalid shutdownTimeout option: ${options.shutdownTimeout}. Must be >= 0`,
+    });
+  }
+  if (
+    options.overflowStrategy !== undefined &&
+    options.overflowStrategy !== "reject" &&
+    options.overflowStrategy !== "drop_oldest"
+  ) {
+    throw new RuntimeError({
+      code: RuntimeErrorCode.INVALID_ARGUMENT,
+      message: `Invalid overflowStrategy option: ${String(options.overflowStrategy)}`,
+    });
+  }
+  if (
+    options.defaultExecutor !== undefined &&
+    options.defaultExecutor !== "thread" &&
+    options.defaultExecutor !== "process" &&
+    options.defaultExecutor !== "cli"
+  ) {
+    throw new RuntimeError({
+      code: RuntimeErrorCode.INVALID_ARGUMENT,
+      message: `Invalid defaultExecutor option: ${String(options.defaultExecutor)}`,
+    });
+  }
+}
 
 export class TaskRuntime {
   readonly options: RuntimeOptions;
@@ -47,10 +119,23 @@ export class TaskRuntime {
   private readonly threadExecutor: ThreadExecutor;
   private readonly processExecutor: ProcessExecutor;
   private readonly cliExecutor: CLIExecutor;
+  private readonly hasExplicitMaxConcurrency: boolean;
+  private readonly resolvedResource?: ResourceLimits;
+  private readonly createdAt = Date.now();
+  private signalHandlersCleanup?: () => void;
 
   constructor(options: RuntimeOptions = {}) {
+    validateRuntimeOptions(options);
     this.options = options;
-    this.events = new RuntimeEventEmitter();
+    this.events = new RuntimeEventEmitter(
+      options.logger
+        ? (event, err) => {
+            options.logger?.error(
+              `Event listener error on "${event}": ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        : undefined
+    );
     this.metrics = new MetricsCollector(this.events);
 
     if (options.logger) {
@@ -67,10 +152,11 @@ export class TaskRuntime {
     });
 
     const defaultWorkerCount = resolveWorkerCount(options.workers);
+    this.hasExplicitMaxConcurrency = options.maxConcurrency !== undefined;
     const resolvedMaxConcurrency =
       options.maxConcurrency !== undefined
         ? options.maxConcurrency
-        : options.defaultExecutor === "process" || options.defaultExecutor === "cli"
+        : options.defaultExecutor === "cli"
         ? 0
         : defaultWorkerCount;
 
@@ -84,6 +170,7 @@ export class TaskRuntime {
         };
       }
     }
+    this.resolvedResource = resolvedResource;
 
     this.scheduler = new TaskScheduler({
       maxConcurrency: resolvedMaxConcurrency,
@@ -106,8 +193,28 @@ export class TaskRuntime {
       },
       this.events
     );
-    this.processExecutor = new ProcessExecutor({ resource: resolvedResource });
+    this.processExecutor = new ProcessExecutor(
+      {
+        size: defaultWorkerCount,
+        resource: resolvedResource,
+        maxTasksPerWorker: options.maxTasksPerWorker,
+        pooled: options.processPool,
+      },
+      this.events
+    );
     this.cliExecutor = new CLIExecutor();
+
+    if (options.handleSignals) {
+      const onSignal = () => {
+        this.shutdown().catch(() => {});
+      };
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+      this.signalHandlersCleanup = () => {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+      };
+    }
 
     if (options.eager) {
       this.warmup().catch(() => {});
@@ -119,10 +226,22 @@ export class TaskRuntime {
   }
 
   /**
-   * Pre-spawns all worker threads and waits until they are fully initialized and ready.
+   * Pre-spawns all worker threads (and process pool if defaultExecutor is 'process')
+   * and waits until they are fully initialized and ready.
    */
   async warmup(): Promise<void> {
+    if (this.options.defaultExecutor === "process") {
+      await this.processExecutor.warmup();
+      return;
+    }
     await this.threadExecutor.warmup();
+  }
+
+  /**
+   * Checks worker thread responsiveness via PING/PONG heartbeat.
+   */
+  async pingWorkers(timeoutMs?: number): Promise<boolean> {
+    return this.threadExecutor.ping(timeoutMs);
   }
 
   /**
@@ -134,10 +253,19 @@ export class TaskRuntime {
   }
 
   /**
-   * Dynamically resizes the worker thread pool.
+   * Dynamically resizes the worker thread pool (and process pool when applicable).
    */
   resizeWorkers(newSize: number): void {
     this.threadExecutor.resize(newSize);
+    if (this.options.defaultExecutor === "process") {
+      this.processExecutor.resize(newSize);
+    }
+    if (
+      !this.hasExplicitMaxConcurrency &&
+      this.options.defaultExecutor !== "cli"
+    ) {
+      this.scheduler.setMaxConcurrency(Math.max(1, Math.floor(newSize)));
+    }
   }
 
   task<TInput = unknown, TOutput = unknown>(
@@ -149,10 +277,12 @@ export class TaskRuntime {
       runOptions: Partial<TaskOptions<TInput>> = {}
     ): Promise<TOutput> => {
       const mergedOptions: TaskOptions<TInput> = {
-        ...this.options,
         ...taskOptions,
         ...runOptions,
       };
+      if (!mergedOptions.resource && this.resolvedResource) {
+        mergedOptions.resource = this.resolvedResource;
+      }
 
       const retryOpts = normalizeRetryOptions(
         mergedOptions.retry ?? this.options.defaultRetry
@@ -221,12 +351,14 @@ export class TaskRuntime {
                 executionId: context.executionId,
                 executor: executorType,
                 onTimeout: async () => {
+                  const stage = context.status === "queued" ? "queued" : "running";
                   context.markTimedOut(timeoutMs);
                   this.events.emit("task:timeout", {
                     taskId: context.taskId,
                     executionId: context.executionId,
                     taskName: mergedOptions.name,
                     timeoutMs,
+                    stage,
                   });
                   await executor.terminate(context.executionId, "Timeout");
                 },
@@ -273,7 +405,10 @@ export class TaskRuntime {
       );
     };
 
-    return createTaskCallable(executorRunner, taskOptions);
+    return createTaskCallable(executorRunner, taskOptions, {
+      getDefaultChunkDivisor: () =>
+        this.threadExecutor.stats().total || resolveWorkerCount(this.options.workers),
+    });
   }
 
   cli<TInput = unknown, TOutput = unknown>(
@@ -414,6 +549,51 @@ export class TaskRuntime {
   }
 
   /**
+   * Returns a production health and readiness snapshot for /healthz and /readyz endpoints.
+   */
+  health(): RuntimeHealth {
+    const state = this.state;
+    const threadStats = this.threadExecutor.stats();
+    const processStats = this.processExecutor.stats();
+    const stats = this.metrics.getStats(threadStats);
+    const maxSize =
+      this.options.maxQueueSize && this.options.maxQueueSize > 0
+        ? this.options.maxQueueSize
+        : 0;
+    const pending = this.scheduler.pendingCount;
+    const utilization = maxSize > 0 ? Math.min(1, pending / maxSize) : 0;
+
+    let status: RuntimeHealth["status"] = "healthy";
+    if (state === "stopped" || state === "draining") {
+      status = "unhealthy";
+    } else if (maxSize > 0 && utilization >= 0.9) {
+      status = "degraded";
+    }
+
+    return {
+      status,
+      state,
+      uptimeMs: Date.now() - this.createdAt,
+      workers: {
+        active: threadStats.active,
+        idle: threadStats.idle ?? 0,
+        total: threadStats.total ?? 0,
+      },
+      processes: {
+        active: processStats.active,
+        idle: processStats.idle ?? 0,
+        total: processStats.total ?? 0,
+      },
+      queue: {
+        pending,
+        maxSize,
+        utilization: Math.round(utilization * 1000) / 1000,
+      },
+      stats,
+    };
+  }
+
+  /**
    * Returns a real-time snapshot of all currently active task executions.
    */
   getActiveTasks(): ActiveTaskInfo[] {
@@ -461,6 +641,10 @@ export class TaskRuntime {
   }
 
   async destroy(): Promise<void> {
+    if (this.signalHandlersCleanup) {
+      this.signalHandlersCleanup();
+      this.signalHandlersCleanup = undefined;
+    }
     this.lifecycle.forceStop();
     this.scheduler.clear("Runtime destroyed");
     await Promise.allSettled([

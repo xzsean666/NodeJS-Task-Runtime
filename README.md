@@ -2,8 +2,8 @@
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9+-blue.svg)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-126%20Passing-brightgreen.svg)]()
-[![Version](https://img.shields.io/badge/Version-0.2.0-orange.svg)]()
+[![Tests](https://img.shields.io/badge/Tests-176%20Passing-brightgreen.svg)]()
+[![Version](https://img.shields.io/badge/Version-0.2.1-orange.svg)]()
 
 A simple, unified, enterprise-grade **Task Execution Runtime** for Node.js.
 
@@ -20,10 +20,10 @@ A simple, unified, enterprise-grade **Task Execution Runtime** for Node.js.
 
 ## ✨ Key Features
 
-- 🧵 **Worker Threads Pool**: Zero-configuration worker thread execution with automated CPU-core sensing (`workers: "auto"`), lazy worker initialization, dynamic runtime pool resizing (`runtime.resizeWorkers(n)`), and server prewarming (`runtime.warmup()`, `eager: true`).
+- 🧵 **Worker Threads & Process Pools**: Zero-configuration `WorkerPool` and persistent IPC `ProcessPool` with automated CPU-core sensing (`workers: "auto"`), `fnId` IPC caching, dynamic resizing (`runtime.resizeWorkers(n)`), worker recycling (`maxTasksPerWorker`), and server prewarming (`runtime.warmup()`, `eager: true`).
 - ⚡ **Zero-Copy Transferable Objects**: Transfer `ArrayBuffer` and `MessagePort` ownership seamlessly (`transferList: [buf]`) without expensive structured clone memory copying.
-- 💻 **Unified CLI & Child Process Execution**: Seamlessly invoke external binaries, CLI tools (FFmpeg, Rust/Go utilities, shell scripts) with dynamic argument/command mapping, stdin/stdout formatters (JSON/string/binary/pipe), and zombie process prevention.
-- 📁 **Managed Temp Files & Directories**: Built-in scratch workspace (`context.createTempFile()`, `context.createTempDir()`) with automatic leak protection (`autoCleanTemp: "on_error" | "always"`).
+- 💻 **Unified CLI & Child Process Execution**: Seamlessly invoke external binaries, CLI tools (FFmpeg, Rust/Go utilities, shell scripts) with dynamic argument/command mapping, stdin/stdout formatters (`json`/`string`/`binary`/`pipe`/`ignore`), `inheritEnv: false` secret isolation, and POSIX process-tree termination to prevent zombie grandchildren.
+- 📁 **Managed Temp Files & Directories**: Built-in scratch workspace (`context.createTempFile()`, `context.createTempDir()`) with path-traversal protection and automatic leak protection (`autoCleanTemp: "on_error" | "always"`).
 - 🛡️ **Stdio Buffer Protection & Live Streaming**: Prevent OOM with configurable `maxBuffer` limits, and hook into stdout/stderr in real-time via `onStdout` and `onStderr`.
 - ⚡ **Priority Queue & Concurrency Control**: Stable FIFO priority scheduling, per-task and global concurrency bounds, and an optimized $O(N)$ selective dequeuing algorithm.
 - 🛡️ **Crash Recovery & Auto-Healing**: Immediate detection of worker crashes or process errors with automatic worker replacement and isolated task error propagation.
@@ -33,8 +33,8 @@ A simple, unified, enterprise-grade **Task Execution Runtime** for Node.js.
 - 📦 **Advanced Batch Processing**: Execute batches with `task.batch()` (fail-fast) or `task.batchSettled()` (fault-tolerant `PromiseSettledResult`), with optional `batchConcurrency` windowing.
 - 🚦 **Backpressure & Queue Overflow Protection**: Configure `maxQueueSize` with `overflowStrategy: "reject" | "drop_oldest"` to prevent memory exhaustion under high ingest rates.
 - 📈 **Real-Time Progress Reporting & Task Inspector**: Long-running tasks report execution progress via `context.reportProgress(percent, msg)`. Live inspection of active running tasks via `runtime.getActiveTasks()`.
-- 📊 **Full Observability & Metrics**: Real-time runtime statistics (`runtime.stats()`), execution durations, event emitter (`task:queued`, `task:start`, `task:progress`, `task:complete`, `task:error`, `task:retry`, `worker:spawn`, `worker:crash`, `lifecycle:change`), and logger adapters.
-- 🛑 **Graceful Shutdown**: Safely drain both active and pending queued tasks before shutting down, with configurable timeout fallback.
+- 📊 **Full Observability, Percentiles & Health Probes**: Real-time statistics (`runtime.stats()` including `p50`/`p95`/`p99` & `maxDurationMs`), readiness snapshots (`runtime.health()`, `runtime.pingWorkers()`), isolated event emitter listeners, and logger adapters.
+- 🛑 **Graceful Shutdown & Signal Handling**: Safely drain both active and pending queued tasks (`handleSignals: true`, NestJS `OnModuleDestroy` integration) with configurable timeout fallback.
 
 ---
 
@@ -411,6 +411,8 @@ active.forEach((task) => {
 | `defaultRetry` | `number \| RetryOptions` | `undefined` | Global default retry configuration |
 | `defaultExecutor`| `'thread' \| 'process' \| 'cli'` | `'thread'` | Global default executor backend |
 | `shutdownTimeout`| `number` | `10000` | Graceful shutdown timeout in milliseconds |
+| `handleSignals` | `boolean` | `false` | Automatically trigger `shutdown()` on `SIGINT` / `SIGTERM` |
+| `processPool` | `boolean` | `true` | Reuse persistent IPC child processes for `ProcessExecutor` tasks |
 
 ### `TaskOptions`
 
@@ -426,6 +428,7 @@ active.forEach((task) => {
 | `resource` | `ResourceLimits` | `undefined` | Resource limits (e.g. `maxMemoryMb`) |
 | `cwd` | `string` | `process.cwd()` | Working directory for CLI / Process |
 | `env` | `Record<string, string>` | `process.env` | Environment variables for CLI / Process |
+| `inheritEnv` | `boolean` | `true` | Inherit parent `process.env` (set `false` to isolate secrets) |
 | `signal` | `AbortSignal` | `undefined` | External cancellation signal |
 | `transferList` | `ArrayBuffer[]` | `undefined` | Transferable objects for zero-copy memory transfer in Worker Threads |
 | `maxBuffer` | `number` | `10485760` (10MB) | Max buffer limit in bytes for CLI/Process stdout/stderr before aborting |
@@ -449,7 +452,7 @@ active.forEach((task) => {
 ## 🧪 Testing & Verification
 
 ```bash
-# Run test suite (126 unit & integration tests)
+# Run test suite (176 unit & integration tests)
 pnpm test
 
 # Type checking

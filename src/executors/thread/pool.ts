@@ -15,6 +15,32 @@ import type {
 import type { RuntimeEventEmitter } from "../../observability/events.js";
 import { RuntimeError } from "../../execution/error.js";
 
+const MAX_WORKER_KNOWN_FNS = 400;
+const fnMetadataCache = new WeakMap<Function, { fnId: string; fnCode: string }>();
+let globalFnIdCounter = 0;
+
+function getFnPayload(fn: ((input: any) => any) | string | undefined, modulePath?: string): {
+  fnId?: string;
+  fnCode?: string;
+} {
+  if (modulePath) return {};
+  if (typeof fn === "function") {
+    let cached = fnMetadataCache.get(fn);
+    if (!cached) {
+      cached = {
+        fnId: `fn_${++globalFnIdCounter}`,
+        fnCode: fn.toString(),
+      };
+      fnMetadataCache.set(fn, cached);
+    }
+    return cached;
+  }
+  if (typeof fn === "string") {
+    return { fnCode: fn };
+  }
+  return {};
+}
+
 interface PooledWorker {
   id: string;
   worker: Worker;
@@ -23,6 +49,7 @@ interface PooledWorker {
   currentResolve?: (result: unknown) => void;
   currentReject?: (error: unknown) => void;
   tasksExecuted: number;
+  knownFnIds: Set<string>;
 }
 
 interface PendingExecution {
@@ -39,7 +66,9 @@ export class WorkerPool {
   private readonly workers = new Map<string, PooledWorker>();
   private readonly readyWorkers = new Set<string>();
   private readonly waitQueue: PendingExecution[] = [];
+  private waitQueueHead = 0;
   private readonly warmupResolvers: Array<() => void> = [];
+  private readonly pendingPings = new Map<string, () => void>();
   private isDestroyed = false;
   private isStarted = false;
 
@@ -98,7 +127,7 @@ export class WorkerPool {
   }
 
   get queuedExecutions(): number {
-    return this.waitQueue.length;
+    return this.waitQueue.length - this.waitQueueHead;
   }
 
   start(): void {
@@ -125,6 +154,50 @@ export class WorkerPool {
       this.warmupResolvers.push(resolve);
       this.checkWarmup();
     });
+  }
+
+  /**
+   * Pings all active worker threads to verify responsiveness within timeoutMs.
+   */
+  async ping(timeoutMs = 2000): Promise<boolean> {
+    if (this.isDestroyed) return false;
+    if (!this.isStarted || this.workers.size === 0) return true;
+
+    const checks = Array.from(this.workers.values()).map(
+      (pw) =>
+        new Promise<boolean>((resolve) => {
+          const pingId = randomUUID();
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            this.pendingPings.delete(pingId);
+            resolve(false);
+          }, timeoutMs);
+          timer?.unref?.();
+
+          this.pendingPings.set(pingId, () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(true);
+          });
+
+          try {
+            pw.worker.postMessage({ type: "PING", pingId });
+          } catch {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              this.pendingPings.delete(pingId);
+              resolve(false);
+            }
+          }
+        })
+    );
+
+    const results = await Promise.all(checks);
+    return results.every(Boolean);
   }
 
   private checkWarmup(): void {
@@ -167,7 +240,7 @@ export class WorkerPool {
 
       if (signal) {
         const onAbort = () => {
-          const idx = this.waitQueue.indexOf(pending);
+          const idx = this.waitQueue.indexOf(pending, this.waitQueueHead);
           if (idx !== -1) {
             this.waitQueue.splice(idx, 1);
             cleanupSignal?.();
@@ -218,10 +291,12 @@ export class WorkerPool {
     }
 
     // Also remove from waitQueue if it's still waiting
-    const idx = this.waitQueue.findIndex((p) => p.payload.executionId === executionId);
-    if (idx !== -1) {
-      const pending = this.waitQueue.splice(idx, 1)[0];
-      pending.reject(RuntimeError.cancelled(reason, { executionId, executor: "thread" }));
+    for (let i = this.waitQueueHead; i < this.waitQueue.length; i++) {
+      if (this.waitQueue[i]?.payload.executionId === executionId) {
+        const pending = this.waitQueue.splice(i, 1)[0];
+        pending.reject(RuntimeError.cancelled(reason, { executionId, executor: "thread" }));
+        return;
+      }
     }
   }
 
@@ -229,15 +304,23 @@ export class WorkerPool {
     if (this.isDestroyed) return;
     this.isDestroyed = true;
     this.readyWorkers.clear();
+    for (const done of this.pendingPings.values()) {
+      done();
+    }
+    this.pendingPings.clear();
     while (this.warmupResolvers.length > 0) {
       this.warmupResolvers.shift()?.();
     }
 
     // Reject all queued executions
-    while (this.waitQueue.length > 0) {
-      const pending = this.waitQueue.shift()!;
-      pending.reject(RuntimeError.runtimeStopped("Worker pool destroyed"));
+    for (let i = this.waitQueueHead; i < this.waitQueue.length; i++) {
+      const pending = this.waitQueue[i];
+      if (pending) {
+        pending.reject(RuntimeError.runtimeStopped("Worker pool destroyed"));
+      }
     }
+    this.waitQueue.length = 0;
+    this.waitQueueHead = 0;
 
     // Terminate all workers
     const terminations: Promise<number>[] = [];
@@ -285,6 +368,7 @@ export class WorkerPool {
       worker,
       busy: false,
       tasksExecuted: 0,
+      knownFnIds: new Set(),
     };
 
     this.workers.set(workerId, pooled);
@@ -315,14 +399,24 @@ export class WorkerPool {
       return;
     }
 
+    if (msg.type === "PONG" && msg.pingId) {
+      const done = this.pendingPings.get(msg.pingId);
+      if (done) {
+        this.pendingPings.delete(msg.pingId);
+        done();
+      }
+      return;
+    }
+
     if (msg.type === "SUCCESS" && pooled.currentExecutionId === msg.executionId) {
       const resolve = pooled.currentResolve;
       pooled.tasksExecuted++;
-      const shouldRecycle = Boolean(
-        this.options.maxTasksPerWorker &&
-        this.options.maxTasksPerWorker > 0 &&
-        pooled.tasksExecuted >= this.options.maxTasksPerWorker
-      );
+      const shouldRecycle =
+        Boolean(
+          this.options.maxTasksPerWorker &&
+          this.options.maxTasksPerWorker > 0 &&
+          pooled.tasksExecuted >= this.options.maxTasksPerWorker
+        ) || this.workers.size > this.targetSize;
 
       this.resetWorkerState(pooled);
       if (resolve) {
@@ -338,11 +432,12 @@ export class WorkerPool {
     if (msg.type === "ERROR" && pooled.currentExecutionId === msg.executionId) {
       const reject = pooled.currentReject;
       pooled.tasksExecuted++;
-      const shouldRecycle = Boolean(
-        this.options.maxTasksPerWorker &&
-        this.options.maxTasksPerWorker > 0 &&
-        pooled.tasksExecuted >= this.options.maxTasksPerWorker
-      );
+      const shouldRecycle =
+        Boolean(
+          this.options.maxTasksPerWorker &&
+          this.options.maxTasksPerWorker > 0 &&
+          pooled.tasksExecuted >= this.options.maxTasksPerWorker
+        ) || this.workers.size > this.targetSize;
 
       this.resetWorkerState(pooled);
       if (reject) {
@@ -435,49 +530,87 @@ export class WorkerPool {
     pooled.currentReject = undefined;
   }
 
+  private shiftPending(): PendingExecution | undefined {
+    if (this.waitQueueHead >= this.waitQueue.length) {
+      return undefined;
+    }
+    const item = this.waitQueue[this.waitQueueHead];
+    this.waitQueue[this.waitQueueHead] = undefined as unknown as PendingExecution;
+    this.waitQueueHead++;
+    if (this.waitQueueHead >= this.waitQueue.length) {
+      this.waitQueue.length = 0;
+      this.waitQueueHead = 0;
+    } else if (this.waitQueueHead > 64 && this.waitQueueHead * 2 >= this.waitQueue.length) {
+      this.waitQueue.splice(0, this.waitQueueHead);
+      this.waitQueueHead = 0;
+    }
+    return item;
+  }
+
   private drainQueue(): void {
-    if (this.isDestroyed || this.waitQueue.length === 0) return;
+    if (this.isDestroyed || this.waitQueueHead >= this.waitQueue.length) return;
 
     for (const pooled of this.workers.values()) {
-      if (this.waitQueue.length === 0) break;
-      if (pooled.busy) continue;
+      while (this.waitQueueHead < this.waitQueue.length) {
+        if (pooled.busy) break;
 
-      const pending = this.waitQueue.shift()!;
-      if (pending.signal?.aborted) {
-        pending.reject(
-          RuntimeError.cancelled(String(pending.signal.reason ?? "Aborted before dispatch"), {
-            executionId: pending.payload.executionId,
-            executor: "thread",
-          })
-        );
-        continue;
+        const pending = this.shiftPending();
+        if (!pending) break;
+
+        if (pending.signal?.aborted) {
+          pending.reject(
+            RuntimeError.cancelled(String(pending.signal.reason ?? "Aborted before dispatch"), {
+              executionId: pending.payload.executionId,
+              executor: "thread",
+            })
+          );
+          continue;
+        }
+
+        const { fnId, fnCode } = getFnPayload(pending.payload.fn, pending.payload.modulePath);
+        const isKnownFn = Boolean(fnId && pooled.knownFnIds.has(fnId));
+
+        const message: WorkerInboundMessage = {
+          type: "EXECUTE",
+          executionId: pending.payload.executionId,
+          fnId,
+          fnCode: isKnownFn ? undefined : fnCode,
+          modulePath: pending.payload.modulePath,
+          exportName: pending.payload.exportName,
+          input: pending.payload.input,
+          isChunk: pending.payload.isChunk,
+        };
+
+        pooled.busy = true;
+        pooled.currentExecutionId = pending.payload.executionId;
+        pooled.currentResolve = pending.resolve;
+        pooled.currentReject = pending.reject;
+
+        try {
+          const transferList = normalizeTransferList(pending.payload.transferList);
+          if (transferList.length > 0) {
+            pooled.worker.postMessage(message, transferList as any);
+          } else {
+            pooled.worker.postMessage(message);
+          }
+          if (fnId && !isKnownFn) {
+            if (pooled.knownFnIds.size >= MAX_WORKER_KNOWN_FNS) {
+              const oldestFnId = pooled.knownFnIds.values().next().value;
+              if (oldestFnId !== undefined) pooled.knownFnIds.delete(oldestFnId);
+            }
+            pooled.knownFnIds.add(fnId);
+          }
+        } catch (err) {
+          this.resetWorkerState(pooled);
+          pending.reject(
+            RuntimeError.from(err, {
+              executionId: pending.payload.executionId,
+              executor: "thread",
+            })
+          );
+        }
       }
-
-      pooled.busy = true;
-      pooled.currentExecutionId = pending.payload.executionId;
-      pooled.currentResolve = pending.resolve;
-      pooled.currentReject = pending.reject;
-
-      const fn = pending.payload.fn;
-      const modulePath = pending.payload.modulePath;
-      const fnCode = typeof fn === "function" ? fn.toString() : (modulePath ? undefined : (typeof fn === "string" ? fn : undefined));
-
-      const message: WorkerInboundMessage = {
-        type: "EXECUTE",
-        executionId: pending.payload.executionId,
-        fnCode,
-        modulePath,
-        exportName: pending.payload.exportName,
-        input: pending.payload.input,
-        isChunk: pending.payload.isChunk,
-      };
-
-      const transferList = normalizeTransferList(pending.payload.transferList);
-      if (transferList.length > 0) {
-        pooled.worker.postMessage(message, transferList as any);
-      } else {
-        pooled.worker.postMessage(message);
-      }
+      if (this.waitQueueHead >= this.waitQueue.length) break;
     }
   }
 }

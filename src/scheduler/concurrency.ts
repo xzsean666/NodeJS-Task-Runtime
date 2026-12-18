@@ -46,6 +46,10 @@ export class ConcurrencyLimiter {
     return this.taskLimits.get(taskKey) ?? Infinity;
   }
 
+  hasGlobalSlot(): boolean {
+    return this.currentGlobalActive < this.globalLimit;
+  }
+
   canAcquire(taskKey?: string, customTaskLimit?: number): boolean {
     if (this.currentGlobalActive >= this.globalLimit) {
       return false;

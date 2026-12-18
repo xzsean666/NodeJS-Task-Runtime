@@ -49,9 +49,29 @@ if (parentPort) {
     };
   }
 
+  if (typeof globalThis.__name !== "function") {
+    globalThis.__name = function (target) { return target; };
+  }
+
   const fnCache = new Map();
   const MAX_FN_CACHE = 500;
   let currentExecutionId = null;
+
+  function compileFn(fnCode) {
+    const trimmed = fnCode.trim();
+    if (
+      trimmed.startsWith("async function") ||
+      trimmed.startsWith("function") ||
+      trimmed.startsWith("(") ||
+      trimmed.includes("=>")
+    ) {
+      return (0, eval)("(" + trimmed + ")");
+    }
+    if (trimmed.startsWith("async ")) {
+      return (0, eval)("(async function " + trimmed.slice(6) + ")");
+    }
+    return (0, eval)("(function " + trimmed + ")");
+  }
 
   process.on("unhandledRejection", (reason) => {
     if (parentPort && currentExecutionId) {
@@ -71,12 +91,12 @@ if (parentPort) {
     if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "PING") {
-      parentPort.postMessage({ type: "PONG" });
+      parentPort.postMessage({ type: "PONG", pingId: msg.pingId });
       return;
     }
 
     if (msg.type === "EXECUTE") {
-      const { executionId, fnCode, modulePath, exportName, input, isChunk } = msg;
+      const { executionId, fnId, fnCode, modulePath, exportName, input, isChunk } = msg;
       currentExecutionId = executionId;
       try {
         let fn;
@@ -89,30 +109,22 @@ if (parentPort) {
                 : (typeof mod?.default === "function"
                     ? mod.default
                     : (mod?.default?.default || mod)));
-        } else if (fnCode) {
-          fn = fnCache.get(fnCode);
-          if (!fn) {
-            // Evaluate function from string safely
-            const trimmed = fnCode.trim();
-            if (
-              trimmed.startsWith("async function") ||
-              trimmed.startsWith("function") ||
-              trimmed.startsWith("(") ||
-              trimmed.includes("=>")
-            ) {
-              fn = (0, eval)("(" + trimmed + ")");
-            } else if (trimmed.startsWith("async ")) {
-              fn = (0, eval)("(async function " + trimmed.slice(6) + ")");
-            } else {
-              fn = (0, eval)("(function " + trimmed + ")");
-            }
+        } else if (fnId || fnCode) {
+          const cacheKey = fnId || fnCode;
+          fn = fnCache.get(cacheKey);
+          if (!fn && fnCode) {
+            fn = compileFn(fnCode);
             if (typeof fn === "function") {
-              if (fnCache.size >= MAX_FN_CACHE) {
+              if (fnCache.has(cacheKey)) {
+                fnCache.delete(cacheKey);
+              } else if (fnCache.size >= MAX_FN_CACHE) {
                 const firstKey = fnCache.keys().next().value;
                 if (firstKey !== undefined) fnCache.delete(firstKey);
               }
-              fnCache.set(fnCode, fn);
+              fnCache.set(cacheKey, fn);
             }
+          } else if (!fn) {
+            throw new Error("Cached function not found in worker for fnId: " + fnId);
           }
         } else {
           throw new Error("Worker received neither modulePath nor fnCode");

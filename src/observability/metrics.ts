@@ -5,6 +5,17 @@
 import type { RuntimeStats } from "../core/types.js";
 import type { RuntimeEventEmitter } from "./events.js";
 
+const DURATION_WINDOW_SIZE = 1024;
+
+function computePercentile(sorted: number[], percentile: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1)
+  );
+  return Math.round(sorted[idx] * 100) / 100;
+}
+
 export class MetricsCollector {
   private totalTasks = 0;
   private completedTasks = 0;
@@ -15,10 +26,27 @@ export class MetricsCollector {
   private queuedTasks = 0;
   private activeExecutions = 0;
   private totalDurationMs = 0;
+  private maxDurationMs = 0;
+  private readonly durationSamples: number[] = [];
+  private durationSampleCursor = 0;
 
   constructor(eventEmitter?: RuntimeEventEmitter) {
     if (eventEmitter) {
       this.bindEvents(eventEmitter);
+    }
+  }
+
+  private recordDuration(durationMs: number): void {
+    const safeDuration = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0;
+    this.totalDurationMs += safeDuration;
+    if (safeDuration > this.maxDurationMs) {
+      this.maxDurationMs = safeDuration;
+    }
+    if (this.durationSamples.length < DURATION_WINDOW_SIZE) {
+      this.durationSamples.push(safeDuration);
+    } else {
+      this.durationSamples[this.durationSampleCursor] = safeDuration;
+      this.durationSampleCursor = (this.durationSampleCursor + 1) % DURATION_WINDOW_SIZE;
     }
   }
 
@@ -36,20 +64,25 @@ export class MetricsCollector {
     events.on("task:complete", (e) => {
       this.activeExecutions = Math.max(0, this.activeExecutions - 1);
       this.completedTasks++;
-      this.totalDurationMs += e.durationMs;
+      this.recordDuration(e.durationMs);
     });
 
     events.on("task:error", (e) => {
       this.activeExecutions = Math.max(0, this.activeExecutions - 1);
       this.failedTasks++;
-      this.totalDurationMs += e.durationMs;
+      this.recordDuration(e.durationMs);
       if (e.error.timeout) {
         this.timedOutTasks++;
       }
     });
 
-    events.on("task:timeout", () => {
-      // task:timeout metric will be accounted when task:error fires or if standalone
+    events.on("task:timeout", (e) => {
+      // Queued timeouts never reach task:start/task:error, so account for them here
+      if (e.stage === "queued") {
+        this.queuedTasks = Math.max(0, this.queuedTasks - 1);
+        this.failedTasks++;
+        this.timedOutTasks++;
+      }
     });
 
     events.on("task:cancel", (e) => {
@@ -75,6 +108,8 @@ export class MetricsCollector {
   getStats(workerStats?: { active?: number; idle?: number; total?: number }): RuntimeStats {
     const finishedTasks = this.completedTasks + this.failedTasks;
     const avgDuration = finishedTasks > 0 ? this.totalDurationMs / finishedTasks : 0;
+    const sortedSamples =
+      this.durationSamples.length > 0 ? [...this.durationSamples].sort((a, b) => a - b) : [];
 
     return {
       totalTasks: this.totalTasks,
@@ -89,6 +124,10 @@ export class MetricsCollector {
       idleWorkers: workerStats?.idle ?? 0,
       totalWorkers: workerStats?.total ?? 0,
       averageDurationMs: Math.round(avgDuration * 100) / 100,
+      p50DurationMs: computePercentile(sortedSamples, 50),
+      p95DurationMs: computePercentile(sortedSamples, 95),
+      p99DurationMs: computePercentile(sortedSamples, 99),
+      maxDurationMs: Math.round(this.maxDurationMs * 100) / 100,
     };
   }
 
@@ -102,5 +141,8 @@ export class MetricsCollector {
     this.queuedTasks = 0;
     this.activeExecutions = 0;
     this.totalDurationMs = 0;
+    this.maxDurationMs = 0;
+    this.durationSamples.length = 0;
+    this.durationSampleCursor = 0;
   }
 }

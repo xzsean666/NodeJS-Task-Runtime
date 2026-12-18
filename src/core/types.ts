@@ -129,6 +129,12 @@ export interface TaskOptions<TInput = unknown> {
   env?: Record<string, string>;
 
   /**
+   * Inherit parent process environment variables for CLI / Process execution.
+   * Default: true. Set to false to avoid leaking parent secrets into child processes.
+   */
+  inheritEnv?: boolean;
+
+  /**
    * External AbortSignal for task cancellation.
    */
   signal?: AbortSignal;
@@ -146,7 +152,7 @@ export interface TaskOptions<TInput = unknown> {
   /**
    * Standard input data protocol.
    */
-  stdin?: "json" | "string" | "binary" | "pipe";
+  stdin?: "json" | "string" | "binary" | "pipe" | "ignore";
 
   /**
    * Standard output data protocol.
@@ -333,6 +339,18 @@ export interface RuntimeOptions {
    * Graceful shutdown timeout in milliseconds. Default: 10000ms.
    */
   shutdownTimeout?: number;
+
+  /**
+   * Register SIGINT/SIGTERM process handlers to trigger graceful shutdown automatically.
+   * Default: false.
+   */
+  handleSignals?: boolean;
+
+  /**
+   * Enable persistent process pooling for ProcessExecutor tasks.
+   * Default: true. Set to false to force spawning a fresh child process per task.
+   */
+  processPool?: boolean;
 }
 
 /**
@@ -351,6 +369,35 @@ export interface RuntimeStats {
   idleWorkers: number;
   totalWorkers: number;
   averageDurationMs: number;
+  p50DurationMs: number;
+  p95DurationMs: number;
+  p99DurationMs: number;
+  maxDurationMs: number;
+}
+
+/**
+ * Runtime health & readiness snapshot suitable for /healthz and /readyz probes.
+ */
+export interface RuntimeHealth {
+  status: "healthy" | "degraded" | "unhealthy";
+  state: LifecycleState;
+  uptimeMs: number;
+  workers: {
+    active: number;
+    idle: number;
+    total: number;
+  };
+  processes: {
+    active: number;
+    idle: number;
+    total: number;
+  };
+  queue: {
+    pending: number;
+    maxSize: number;
+    utilization: number;
+  };
+  stats: RuntimeStats;
 }
 
 /**

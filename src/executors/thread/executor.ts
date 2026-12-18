@@ -26,6 +26,10 @@ export class ThreadExecutor implements Executor {
     await this.pool.warmup();
   }
 
+  async ping(timeoutMs?: number): Promise<boolean> {
+    return this.pool.ping(timeoutMs);
+  }
+
   async execute<TInput, TOutput>(context: ExecutionContext<TInput, TOutput>): Promise<TOutput> {
     const fn = (context as any).handler ?? context.options.metadata?.fn;
     let modulePath = context.options.metadata?.modulePath as string | undefined;
