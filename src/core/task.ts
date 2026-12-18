@@ -109,9 +109,12 @@ export function createTaskCallable<TInput = unknown, TOutput = unknown>(
     batchOptions?: BatchOptions<TInput>
   ): Promise<TOutput[]> {
     const concurrency = batchOptions?.batchConcurrency ?? 0;
-    const isChunked = Boolean(
-      batchOptions?.chunked || (batchOptions?.chunkSize && batchOptions.chunkSize > 0)
-    );
+    const effectiveExecutor = batchOptions?.executor ?? options.executor;
+    const isChunked =
+      effectiveExecutor !== "cli" &&
+      Boolean(
+        batchOptions?.chunked || (batchOptions?.chunkSize && batchOptions.chunkSize > 0)
+      );
 
     if (isChunked && inputs.length > 0) {
       const defaultDivisor = Math.max(1, hints?.getDefaultChunkDivisor?.() ?? 4);

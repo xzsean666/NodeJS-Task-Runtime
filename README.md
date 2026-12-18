@@ -2,7 +2,7 @@
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9+-blue.svg)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-176%20Passing-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/Tests-177%20Passing-brightgreen.svg)]()
 [![Version](https://img.shields.io/badge/Version-0.2.1-orange.svg)]()
 
 A simple, unified, enterprise-grade **Task Execution Runtime** for Node.js.
@@ -452,7 +452,7 @@ active.forEach((task) => {
 ## 🧪 Testing & Verification
 
 ```bash
-# Run test suite (176 unit & integration tests)
+# Run test suite (177 unit & integration tests)
 pnpm test
 
 # Type checking

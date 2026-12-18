@@ -174,6 +174,8 @@ export class TaskScheduler {
             }
             if (context.status === "timed_out") {
               reject(context.error);
+              this.notifyIdle();
+              this.lifecycleManager?.checkDrainStatus();
               return;
             }
             const cancelErr = context.markCancelled(
@@ -187,6 +189,8 @@ export class TaskScheduler {
               reason: cancelErr.message,
             });
             reject(cancelErr);
+            this.notifyIdle();
+            this.lifecycleManager?.checkDrainStatus();
           }
         };
         context.signal.addEventListener("abort", onAbort, { once: true });
@@ -267,6 +271,8 @@ export class TaskScheduler {
       }
     } finally {
       this.isDispatching = false;
+      this.notifyIdle();
+      this.lifecycleManager?.checkDrainStatus();
     }
   }
 
@@ -398,5 +404,6 @@ export class TaskScheduler {
       }
     }
     this.notifyIdle();
+    this.lifecycleManager?.checkDrainStatus();
   }
 }

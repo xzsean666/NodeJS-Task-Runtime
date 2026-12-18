@@ -291,5 +291,28 @@ describe("Production Readiness Upgrades", () => {
         } catch {}
       }
     });
+
+    it("should resolve shutdown() immediately without hanging when queued tasks are aborted during drain", async () => {
+      runtime = createRuntime({ workers: 1, maxConcurrency: 1, shutdownTimeout: 5000 });
+      const ac = new AbortController();
+
+      const task = runtime.task(
+        () => new Promise<string>((r) => setTimeout(() => r("done"), 60))
+      );
+
+      const p1 = task();
+      const p2 = task(undefined, { signal: ac.signal });
+
+      const start = Date.now();
+      const shutdownPromise = runtime.shutdown();
+      setTimeout(() => ac.abort("abort queued during drain"), 20);
+
+      await expect(p2).rejects.toThrow(/abort/i);
+      await expect(p1).resolves.toBe("done");
+      await shutdownPromise;
+
+      expect(Date.now() - start).toBeLessThan(1000);
+      expect(runtime.state).toBe("stopped");
+    });
   });
 });
